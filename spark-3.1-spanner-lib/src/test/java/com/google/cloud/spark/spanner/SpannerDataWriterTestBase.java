@@ -167,7 +167,8 @@ public abstract class SpannerDataWriterTestBase {
               () -> {
                 writer.commit();
               });
-      assertThat(t).hasMessageThat().isEqualTo("Failed to commit Spanner partition 0");
+      assertThat(t).hasMessageThat().startsWith("Failed to commit Spanner partition 0: ");
+      assertThat(t).hasMessageThat().contains("Simulated immediate failure");
       assertThat(t).hasCauseThat().isInstanceOf(SpannerException.class);
     }
   }

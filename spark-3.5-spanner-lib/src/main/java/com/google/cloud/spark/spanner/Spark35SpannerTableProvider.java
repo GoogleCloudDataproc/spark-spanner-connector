@@ -14,4 +14,15 @@
 
 package com.google.cloud.spark.spanner;
 
-public class Spark35SpannerTableProvider extends SparkSpannerTableProviderBase {}
+import com.google.cloud.spark.spanner.scan.SpannerTable;
+import com.google.cloud.spark.spanner.scan.Spark35SpannerTable;
+import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
+
+public class Spark35SpannerTableProvider extends Spark33SpannerTableProvider {
+
+  @Override
+  public SpannerTable createSpannerTable(CaseInsensitiveStringMap options, StructType schema) {
+    return new Spark35SpannerTable(options, schema);
+  }
+}

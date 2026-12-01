@@ -19,9 +19,10 @@ import com.google.cloud.spanner.ReadContext;
 import com.google.cloud.spanner.ResultSet;
 import com.google.cloud.spanner.Statement;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataTypes;
@@ -33,29 +34,54 @@ public interface SpannerInformationSchema {
 
   Statement tableExistsStatement(String tableName);
 
+  /**
+   * Returns a query yielding the stored table name(s) matching {@code tableName} under the
+   * dialect's identifier resolution rules, or {@code null} if not implemented.
+   */
+  @Nullable
+  default Statement resolveTableNameStatement(String tableName) {
+    return null;
+  }
+
   String quoteIdentifier(String identifier);
 
   String sparkTypeToSpannerType(StructField field);
 
   default String createTableDdl(Identifier ident, StructType schema) {
+    List<String> primaryKeys = new ArrayList<>();
+    for (StructField field : schema.fields()) {
+      if (field.metadata().contains(SpannerUtils.PRIMARY_KEY_TAG)
+          && field.metadata().getBoolean(SpannerUtils.PRIMARY_KEY_TAG)) {
+        primaryKeys.add(field.name());
+      }
+    }
+    return createTableDdl(ident, schema, primaryKeys, Collections.emptyMap());
+  }
+
+  /**
+   * Returns the CREATE TABLE statement for a table with the columns of {@code schema}, in that
+   * order, and the primary key columns {@code primaryKeys}, in key order. {@code columnTypes} maps
+   * column names to Spanner types that replace the types derived from the Spark types, for example
+   * to keep JSON or UUID columns. The column names are looked up with {@link Map#get}, so a
+   * case-insensitive map matches them ignoring case.
+   */
+  default String createTableDdl(
+      Identifier ident,
+      StructType schema,
+      List<String> primaryKeys,
+      Map<String, String> columnTypes) {
     StringBuilder ddl = new StringBuilder();
     ddl.append("CREATE TABLE ").append(quoteIdentifier(ident.name())).append(" (");
     for (StructField field : schema.fields()) {
-      ddl.append(quoteIdentifier(field.name())).append(" ").append(sparkTypeToSpannerType(field));
+      String spannerType = columnTypes.get(field.name());
+      ddl.append(quoteIdentifier(field.name()))
+          .append(" ")
+          .append(spannerType != null ? spannerType : sparkTypeToSpannerType(field));
       if (!field.nullable()) {
         ddl.append(" NOT NULL");
       }
       ddl.append(", ");
     }
-
-    List<String> primaryKeys =
-        Arrays.stream(schema.fields())
-            .filter(
-                f ->
-                    f.metadata().contains(SpannerUtils.PRIMARY_KEY_TAG)
-                        && f.metadata().getBoolean(SpannerUtils.PRIMARY_KEY_TAG))
-            .map(f -> quoteIdentifier(f.name()))
-            .collect(Collectors.toList());
 
     if (primaryKeys.isEmpty()) {
       throw new SpannerConnectorException(
@@ -65,7 +91,11 @@ public interface SpannerInformationSchema {
               + ". Please specify at least one primary key column.");
     }
 
-    ddl.append("PRIMARY KEY (").append(String.join(", ", primaryKeys)).append(")");
+    List<String> quotedPrimaryKeys = new ArrayList<>();
+    for (String primaryKey : primaryKeys) {
+      quotedPrimaryKeys.add(quoteIdentifier(primaryKey));
+    }
+    ddl.append("PRIMARY KEY (").append(String.join(", ", quotedPrimaryKeys)).append(")");
     ddl.append(")");
     return ddl.toString();
   }
@@ -112,12 +142,22 @@ public interface SpannerInformationSchema {
 class GoogleSqlSpannerInformationSchema implements SpannerInformationSchema {
   @Override
   public String quoteIdentifier(String identifier) {
-    return "`" + identifier.replace("`", "``") + "`";
+    if (identifier.indexOf('\r') >= 0
+        || identifier.indexOf('\n') >= 0
+        || identifier.indexOf('\0') >= 0) {
+      throw new SpannerConnectorException(
+          SpannerErrorCode.INVALID_ARGUMENT,
+          "Invalid GoogleSQL identifier containing control characters.");
+    }
+    return "`" + identifier.replace("\\", "\\\\").replace("`", "\\`") + "`";
   }
 
   @Override
   public String sparkTypeToSpannerType(StructField field) {
-    if (field.dataType().equals(DataTypes.LongType)) {
+    if (field.dataType().equals(DataTypes.LongType)
+        || field.dataType().equals(DataTypes.IntegerType)
+        || field.dataType().equals(DataTypes.ShortType)
+        || field.dataType().equals(DataTypes.ByteType)) {
       return "INT64";
     }
     if (field.dataType().equals(DataTypes.StringType)) {
@@ -126,7 +166,8 @@ class GoogleSqlSpannerInformationSchema implements SpannerInformationSchema {
     if (field.dataType().equals(DataTypes.BooleanType)) {
       return "BOOL";
     }
-    if (field.dataType().equals(DataTypes.DoubleType)) {
+    if (field.dataType().equals(DataTypes.DoubleType)
+        || field.dataType().equals(DataTypes.FloatType)) {
       return "FLOAT64";
     }
     if (field.dataType().equals(DataTypes.BinaryType)) {
@@ -175,7 +216,18 @@ class GoogleSqlSpannerInformationSchema implements SpannerInformationSchema {
   @Override
   public Statement tableExistsStatement(String tableName) {
     return Statement.newBuilder(
-            "SELECT COUNT(1) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' AND TABLE_NAME = @tableName")
+            "SELECT COUNT(1) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' AND"
+                + " UPPER(TABLE_NAME) = UPPER(@tableName)")
+        .bind("tableName")
+        .to(tableName)
+        .build();
+  }
+
+  @Override
+  public Statement resolveTableNameStatement(String tableName) {
+    return Statement.newBuilder(
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' AND"
+                + " UPPER(TABLE_NAME) = UPPER(@tableName)")
         .bind("tableName")
         .to(tableName)
         .build();
@@ -190,7 +242,10 @@ class PostgresSpannerInformationSchema implements SpannerInformationSchema {
 
   @Override
   public String sparkTypeToSpannerType(StructField field) {
-    if (field.dataType().equals(DataTypes.LongType)) {
+    if (field.dataType().equals(DataTypes.LongType)
+        || field.dataType().equals(DataTypes.IntegerType)
+        || field.dataType().equals(DataTypes.ShortType)
+        || field.dataType().equals(DataTypes.ByteType)) {
       return "bigint";
     }
     if (field.dataType().equals(DataTypes.StringType)) {
@@ -199,7 +254,8 @@ class PostgresSpannerInformationSchema implements SpannerInformationSchema {
     if (field.dataType().equals(DataTypes.BooleanType)) {
       return "boolean";
     }
-    if (field.dataType().equals(DataTypes.DoubleType)) {
+    if (field.dataType().equals(DataTypes.DoubleType)
+        || field.dataType().equals(DataTypes.FloatType)) {
       return "float8";
     }
     if (field.dataType().equals(DataTypes.BinaryType)) {
@@ -249,7 +305,18 @@ class PostgresSpannerInformationSchema implements SpannerInformationSchema {
   @Override
   public Statement tableExistsStatement(String tableName) {
     return Statement.newBuilder(
-            "SELECT COUNT(1) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1")
+            "SELECT COUNT(1) FROM information_schema.tables WHERE table_schema = 'public' AND"
+                + " (table_name = $1 OR table_name = LOWER($1))")
+        .bind("p1")
+        .to(tableName)
+        .build();
+  }
+
+  @Override
+  public Statement resolveTableNameStatement(String tableName) {
+    return Statement.newBuilder(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND"
+                + " (table_name = $1 OR table_name = LOWER($1))")
         .bind("p1")
         .to(tableName)
         .build();

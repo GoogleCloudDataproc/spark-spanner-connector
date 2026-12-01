@@ -21,7 +21,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public class Spark41SpannerTable extends SpannerTable {
+public class Spark41SpannerTable extends Spark35SpannerTable {
   private static final Logger logger = LoggerFactory.getLogger(Spark41SpannerTable.class);
 
   public Spark41SpannerTable(Map<String, String> properties) {
@@ -44,7 +44,8 @@ public class Spark41SpannerTable extends SpannerTable {
       StructType dfSchema) {
     super(projectId, instanceId, databaseId, tableNameOption, properties, dfSchema);
     logger.info(
-        "Spark41SpannerTable constructor - projectId: {}, instanceId: {}, databaseId: {}, tableNameOption: {}, properties: {}, dfSchema: {}",
+        "Spark41SpannerTable constructor - projectId: {}, instanceId: {}, databaseId: {},"
+            + " tableNameOption: {}, properties: {}, dfSchema: {}",
         projectId,
         instanceId,
         databaseId,

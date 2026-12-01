@@ -68,6 +68,9 @@ public class SparkFilterUtils {
     if (pushAllFilters) {
       return true;
     }
+    if (filter instanceof AlwaysTrue || filter instanceof AlwaysFalse) {
+      return true;
+    }
     if (filter instanceof EqualTo) {
       EqualTo equalTo = (EqualTo) filter;
       return isFilterWithNamedFieldHandled(
@@ -290,7 +293,9 @@ public class SparkFilterUtils {
         || filter instanceof StringStartsWith
         || filter instanceof StringEndsWith
         || filter instanceof StringContains
-        || filter instanceof EqualNullSafe) {
+        || filter instanceof EqualNullSafe
+        || filter instanceof AlwaysTrue
+        || filter instanceof AlwaysFalse) {
       return true;
     }
     if (filter instanceof And) {
@@ -402,6 +407,12 @@ public class SparkFilterUtils {
       @Nullable Map<String, StructField> fields,
       @Nullable String tableQualifier,
       ParameterRegistry parameterRegistry) {
+    if (filter instanceof AlwaysTrue) {
+      return new RenderResult("TRUE", Collections.emptyMap());
+    }
+    if (filter instanceof AlwaysFalse) {
+      return new RenderResult("FALSE", Collections.emptyMap());
+    }
     if (filter instanceof EqualTo) {
       EqualTo equalTo = (EqualTo) filter;
       ParameterRef ref = parameterRegistry.nextParameter();

@@ -2,6 +2,30 @@
 
 ## Next
 
+*   Add row-level deletes (`mutationType=delete`). A delete DataFrame needs only
+    the primary key columns, in any order, and supports
+    `assumeIdempotentRows=true`.
+*   Support generated columns: reads return them, and writes can omit them.
+*   Write strings to `JSON` and `jsonb` columns, and write integer and float
+    values to wider `INT64` and `FLOAT64` columns.
+*   Validate `mutationType` before writing, reject `SaveMode.Overwrite` for
+    deletes and updates, and empty or recreate the table when the write starts
+    instead of when Spark plans the query. `recreate` keeps the Spanner types
+    of the columns and the order of the primary key, and builds the new table
+    definition before dropping the table.
+*   Reject DataFrame columns whose names differ only by case, and find unquoted
+    PostgreSQL tables from a mixed-case `table` option.
+*   Add change data capture (CDC) writes. `operationColumn` applies inserts,
+    updates, and deletes from one DataFrame, `versionColumn` and
+    `deduplicateByPrimaryKey` write only the latest row for each primary key,
+    and `commitTimestampColumns` sets commit timestamp columns.
+*   On Spark 3.2 and later, cluster CDC and deduplicating writes by primary key
+    and sort them by `versionColumn` (`clusterByPrimaryKey`).
+*   Support incremental writes to `SpannerCatalog` tables (`df.writeTo` and
+    `INSERT INTO` with the write options; partial-row, delete, and CDC writes
+    need the catalog option `acceptAnySchema=true`), Spark SQL `DELETE FROM`,
+    and Structured Streaming writes in append mode.
+
 ## 1.6.0 - 2026-11-18
 
 *   Add Spark 4.2 support (`spark-4.2-spanner`, Scala 2.13, Java 17).

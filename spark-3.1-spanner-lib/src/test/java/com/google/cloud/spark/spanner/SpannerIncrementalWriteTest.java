@@ -44,7 +44,11 @@ import com.google.common.util.concurrent.testing.TestingExecutors;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
 import com.google.spanner.v1.BatchWriteResponse;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -2364,5 +2368,105 @@ public class SpannerIncrementalWriteTest {
         .isEqualTo("AccountId");
     assertThat(SpannerWriterUtils.resolveCanonicalColumnName(spannerTypes, "other"))
         .isEqualTo("other");
+  }
+
+  @Test
+  public void testToSerializableCauseReturnsNullAndSerializableCausesUnchanged() {
+    assertThat(SpannerDataWriter.toSerializableCause(null)).isNull();
+
+    IllegalArgumentException serializable =
+        new IllegalArgumentException("outer", new IllegalStateException("inner"));
+    assertThat(SpannerDataWriter.toSerializableCause(serializable)).isSameInstanceAs(serializable);
+  }
+
+  @Test
+  public void testToSerializableCausePreservesNestedCauseAndSuppressedChains() throws Exception {
+    IllegalStateException root = new IllegalStateException("root cause");
+    NonSerializableException middle = new NonSerializableException("middle failure", root);
+    NonSerializableException suppressed =
+        new NonSerializableException("suppressed failure", /* cause= */ null);
+    NonSerializableException outer = new NonSerializableException("outer failure", middle);
+    outer.addSuppressed(suppressed);
+
+    Throwable sanitized = SpannerDataWriter.toSerializableCause(outer);
+    Throwable roundTripped = roundTripSerialize(sanitized);
+
+    assertThat(roundTripped).isInstanceOf(IOException.class);
+    assertThat(roundTripped.getMessage()).contains("NonSerializableException: outer failure");
+    assertThat(roundTripped.getStackTrace()).isEqualTo(outer.getStackTrace());
+
+    Throwable middleCause = roundTripped.getCause();
+    assertThat(middleCause).isInstanceOf(IOException.class);
+    assertThat(middleCause.getMessage()).contains("NonSerializableException: middle failure");
+    assertThat(middleCause.getStackTrace()).isEqualTo(middle.getStackTrace());
+
+    Throwable rootCause = middleCause.getCause();
+    assertThat(rootCause).isInstanceOf(IllegalStateException.class);
+    assertThat(rootCause.getMessage()).isEqualTo("root cause");
+
+    assertThat(roundTripped.getSuppressed()).hasLength(1);
+    assertThat(roundTripped.getSuppressed()[0]).isInstanceOf(IOException.class);
+    assertThat(roundTripped.getSuppressed()[0].getMessage())
+        .contains("NonSerializableException: suppressed failure");
+    assertThat(roundTripped.getSuppressed()[0].getStackTrace())
+        .isEqualTo(suppressed.getStackTrace());
+  }
+
+  @Test
+  public void testToSerializableCauseHandlesCyclicCauseChain() throws Exception {
+    CyclicNonSerializableException first = new CyclicNonSerializableException("first");
+    CyclicNonSerializableException second = new CyclicNonSerializableException("second");
+    first.setCyclicCause(second);
+    second.setCyclicCause(first);
+
+    Throwable sanitized = SpannerDataWriter.toSerializableCause(first);
+    Throwable roundTripped = roundTripSerialize(sanitized);
+
+    assertThat(roundTripped).isInstanceOf(IOException.class);
+    assertThat(roundTripped.getMessage()).contains("CyclicNonSerializableException: first");
+    assertThat(roundTripped.getCause()).isInstanceOf(IOException.class);
+    assertThat(roundTripped.getCause().getMessage())
+        .contains("CyclicNonSerializableException: second");
+    assertThat(roundTripped.getCause().getCause()).isNull();
+  }
+
+  private static Throwable roundTripSerialize(Throwable throwable) throws Exception {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream oos = new ObjectOutputStream(bytes)) {
+      oos.writeObject(throwable);
+    }
+    try (ObjectInputStream ois =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      return (Throwable) ois.readObject();
+    }
+  }
+
+  private static final class NonSerializableException extends Exception {
+    @SuppressWarnings("unused")
+    private final Object nonSerializableField = new Object();
+
+    NonSerializableException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  private static final class CyclicNonSerializableException extends Exception {
+    @SuppressWarnings("unused")
+    private final Object nonSerializableField = new Object();
+
+    private Throwable cyclicCause;
+
+    CyclicNonSerializableException(String message) {
+      super(message);
+    }
+
+    void setCyclicCause(Throwable cyclicCause) {
+      this.cyclicCause = cyclicCause;
+    }
+
+    @Override
+    public synchronized Throwable getCause() {
+      return cyclicCause;
+    }
   }
 }

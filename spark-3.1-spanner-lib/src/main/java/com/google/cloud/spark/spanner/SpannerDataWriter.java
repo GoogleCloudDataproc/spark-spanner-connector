@@ -27,6 +27,7 @@ import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -691,7 +692,12 @@ public class SpannerDataWriter implements DataWriter<InternalRow> {
    */
   @Nullable
   static Throwable toSerializableCause(@Nullable Throwable cause) {
-    if (cause == null) {
+    return toSerializableCause(cause, Collections.newSetFromMap(new IdentityHashMap<>()));
+  }
+
+  @Nullable
+  private static Throwable toSerializableCause(@Nullable Throwable cause, Set<Throwable> visited) {
+    if (cause == null || !visited.add(cause)) {
       return null;
     }
     try (ObjectOutputStream oos = new ObjectOutputStream(new ByteArrayOutputStream())) {
@@ -699,8 +705,16 @@ public class SpannerDataWriter implements DataWriter<InternalRow> {
       return cause;
     } catch (Exception notSerializable) {
       IOException sanitized =
-          new IOException(cause.getClass().getName() + ": " + cause.getMessage());
+          new IOException(
+              cause.getClass().getName() + ": " + cause.getMessage(),
+              toSerializableCause(cause.getCause(), visited));
       sanitized.setStackTrace(cause.getStackTrace());
+      for (Throwable suppressed : cause.getSuppressed()) {
+        Throwable sanitizedSuppressed = toSerializableCause(suppressed, visited);
+        if (sanitizedSuppressed != null) {
+          sanitized.addSuppressed(sanitizedSuppressed);
+        }
+      }
       return sanitized;
     }
   }

@@ -54,8 +54,6 @@ public abstract class SparkSpannerTableProviderBase implements DataSourceRegiste
   public Table getTable(
       StructType schema, Transform[] partitioning, Map<String, String> properties) {
     final CaseInsensitiveStringMap options = new CaseInsensitiveStringMap(properties);
-    boolean enablePartialRowUpdates =
-        Boolean.parseBoolean(options.getOrDefault("enablePartialRowUpdates", "false"));
     boolean hasTable = options.containsKey("table");
     boolean hasGraph = options.containsKey("graph");
     boolean hasQuery = options.containsKey("query");
@@ -99,7 +97,7 @@ public abstract class SparkSpannerTableProviderBase implements DataSourceRegiste
     boolean hasGraph = properties.containsKey("graph");
     boolean hasQuery = properties.containsKey("query");
     if (hasTable && !hasGraph && !hasQuery) {
-      return new SpannerTable(properties);
+      return createSpannerTable(new CaseInsensitiveStringMap(properties), null);
     } else if (!hasTable && hasGraph && !hasQuery) {
       return SpannerGraphBuilder.build(properties);
     } else if (!hasTable && !hasGraph && hasQuery) {

@@ -25,15 +25,22 @@ import com.google.cloud.spanner.Spanner;
 import com.google.cloud.spanner.Statement;
 import com.google.cloud.spark.spanner.graph.SpannerGraphBuilder;
 import com.google.cloud.spark.spanner.scan.SpannerTable;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import com.google.common.base.Verify;
+import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.google.gson.reflect.TypeToken;
 import com.google.spanner.admin.database.v1.UpdateDatabaseDdlMetadata;
+import java.lang.reflect.InvocationTargetException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
+import javax.annotation.Nullable;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.Table;
@@ -55,12 +62,24 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
   public static final Metadata PRIMARY_KEY_METADATA =
       new MetadataBuilder().putBoolean(SpannerUtils.PRIMARY_KEY_TAG, true).build();
   private static final Logger log = LoggerFactory.getLogger(SpannerCatalog.class);
+
+  // Version-specific SpannerTable subclasses, most specific first. Each connector jar bundles
+  // classes up to its target Spark version, so the first available class matches the connector
+  // artifact. Each class has the same constructor as SpannerTable.
+  private static final ImmutableList<String> VERSIONED_TABLE_CLASSES =
+      ImmutableList.of(
+          "com.google.cloud.spark.spanner.scan.Spark41SpannerTable",
+          "com.google.cloud.spark.spanner.scan.Spark35SpannerTable",
+          "com.google.cloud.spark.spanner.scan.Spark33SpannerTable",
+          "com.google.cloud.spark.spanner.scan.Spark32SpannerTable");
+
   private String catalogName;
   private CaseInsensitiveStringMap options;
   private Spanner spanner;
   private String projectId;
   private String instanceId;
   private String databaseId;
+  private final ThreadLocal<Boolean> catalogInsertLoad = new ThreadLocal<>();
 
   // For testing purposes.
   protected Spanner createSpanner(CaseInsensitiveStringMap options) {
@@ -122,15 +141,91 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
     return factorySpannerTable(ident);
   }
 
+  /**
+   * Overrides {@code TableCatalog.loadTable(Identifier, Set<TableWritePrivilege>)} on Spark 3.4+.
+   * When Spark resolves an {@code INSERT} or {@code DataFrameWriterV2} write, generated columns are
+   * omitted from the table schema so Catalyst does not require values that Spanner computes, while
+   * reads and {@code DELETE FROM} keep the full schema. Raw {@link Set} matches the JVM erasure of
+   * {@code Set<TableWritePrivilege>} while compiling against Spark 3.1.
+   */
+  @SuppressWarnings("rawtypes")
+  public Table loadTable(Identifier ident, @Nullable Set writePrivileges)
+      throws NoSuchTableException {
+    if (!hasInsertPrivilege(writePrivileges)) {
+      return loadTable(ident);
+    }
+    Boolean previous = catalogInsertLoad.get();
+    catalogInsertLoad.set(Boolean.TRUE);
+    try {
+      return loadTable(ident);
+    } finally {
+      if (previous == null) {
+        catalogInsertLoad.remove();
+      } else {
+        catalogInsertLoad.set(previous);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  static boolean hasInsertPrivilege(@Nullable Set<?> writePrivileges) {
+    if (writePrivileges == null) {
+      return false;
+    }
+    for (Object privilege : writePrivileges) {
+      if (privilege != null && "INSERT".equalsIgnoreCase(privilege.toString())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public static boolean isGraphIdentifier(Identifier ident) {
     return ident.name().startsWith(GRAPH_IDENTIFIER_PREFIX);
   }
 
   protected Table factorySpannerTable(Identifier ident) {
+    return factorySpannerTable(ident, Boolean.TRUE.equals(catalogInsertLoad.get()));
+  }
+
+  protected Table factorySpannerTable(Identifier ident, boolean forCatalogInsert) {
     String table = ident.name();
     Verify.verifyNotNull(table, "table");
 
-    return new SpannerTable(projectId, instanceId, databaseId, table, options, null);
+    CaseInsensitiveStringMap catalogTableOptions = buildCatalogTableOptions(forCatalogInsert);
+
+    for (String className : VERSIONED_TABLE_CLASSES) {
+      try {
+        return (Table)
+            Class.forName(className)
+                .getConstructor(
+                    String.class,
+                    String.class,
+                    String.class,
+                    String.class,
+                    CaseInsensitiveStringMap.class,
+                    StructType.class)
+                .newInstance(projectId, instanceId, databaseId, table, catalogTableOptions, null);
+      } catch (InvocationTargetException e) {
+        // The class exists but its constructor failed; a less specific class would fail too.
+        Throwables.throwIfUnchecked(e.getCause());
+        throw new IllegalStateException("Failed to create " + className, e.getCause());
+      } catch (ReflectiveOperationException | LinkageError e) {
+        // The connector jar for this Spark version does not include or cannot link this class.
+        log.debug("Skipping {} for catalog table {}: {}", className, table, e.toString());
+      }
+    }
+    return new SpannerTable(projectId, instanceId, databaseId, table, catalogTableOptions, null);
+  }
+
+  @VisibleForTesting
+  CaseInsensitiveStringMap buildCatalogTableOptions(boolean forCatalogInsert) {
+    if (!forCatalogInsert) {
+      return options;
+    }
+    Map<String, String> tableProps = new HashMap<>(options.asCaseSensitiveMap());
+    tableProps.put(SpannerUtils.CATALOG_INSERT_OPTION, "true");
+    return new CaseInsensitiveStringMap(tableProps);
   }
 
   protected Table factorySpannerGraph(Identifier ident) {
@@ -167,9 +262,12 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
     if (pkCols == null || pkCols.isEmpty()) {
       return schema;
     }
-    java.util.Set<String> pkSet = new java.util.HashSet<>();
+    Set<String> pkSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
     for (String col : pkCols.split(",")) {
-      pkSet.add(col.trim());
+      String trimmed = col.trim();
+      if (!trimmed.isEmpty()) {
+        pkSet.add(trimmed);
+      }
     }
     StructField[] enrichedFields = new StructField[schema.fields().length];
     for (int i = 0; i < schema.fields().length; i++) {
@@ -244,24 +342,65 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
 
   @Override
   public boolean dropTable(Identifier ident) {
+    if (ident.namespace().length > 0) {
+      log.warn("Invalid namespace for dropping table: {}", String.join(".", ident.namespace()));
+      return false;
+    }
     DatabaseClient dbClient = getDatabaseClient();
     SpannerInformationSchema schemaInfo = createSchemaInfo(dbClient.getDialect());
+    String storedTableName = resolveStoredTableName(dbClient, schemaInfo, ident.name());
+    if (storedTableName == null) {
+      return false;
+    }
 
     DatabaseAdminClient dbAdminClient = spanner.getDatabaseAdminClient();
     OperationFuture<Void, UpdateDatabaseDdlMetadata> op =
         dbAdminClient.updateDatabaseDdl(
             instanceId,
             databaseId,
-            Collections.singletonList(schemaInfo.dropTableDdl(ident.name())),
+            Collections.singletonList(schemaInfo.dropTableDdl(storedTableName)),
             null);
 
     try {
       op.get();
       return true;
     } catch (ExecutionException | InterruptedException e) {
-      log.warn("Exception while dropping table {}: {}", ident.name(), e.getMessage(), e);
+      log.warn("Exception while dropping table {}: {}", storedTableName, e.getMessage(), e);
     }
     return false;
+  }
+
+  @Nullable
+  private String resolveStoredTableName(
+      DatabaseClient dbClient, SpannerInformationSchema schemaInfo, String tableName) {
+    Statement statement = schemaInfo.resolveTableNameStatement(tableName);
+    if (statement == null) {
+      return tableName;
+    }
+    try (ReadContext readContext = dbClient.singleUse()) {
+      if (readContext == null) {
+        return null;
+      }
+      try (ResultSet resultSet = readContext.executeQuery(statement)) {
+        if (resultSet == null) {
+          return null;
+        }
+        String resolved = null;
+        while (resultSet.next()) {
+          String candidate = resultSet.getString(0);
+          if (tableName.equals(candidate)) {
+            return candidate;
+          }
+          if (resolved == null) {
+            resolved = candidate;
+          }
+        }
+        return resolved;
+      }
+    } catch (Exception e) {
+      log.warn("Error resolving stored table name for {}: {}", tableName, e.getMessage());
+      return null;
+    }
   }
 
   @Override

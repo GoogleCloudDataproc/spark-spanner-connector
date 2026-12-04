@@ -237,7 +237,7 @@ The connector supports the following Spark save modes:
 Save Mode|Behavior
 ---|---
 `Append`|Inserts rows into the existing Spanner table (default).
-`Overwrite`|Clears the existing data before writing. The behavior can be modified by the `overwriteMode` option (see below).
+`Overwrite`|Clears the existing data before writing. The behavior can be modified by the `overwriteMode` option (see below). Not supported with `mutationType=delete`, `mutationType=update`, or `operationColumn`, because those writes need the existing rows. With `enablePartialRowUpdates=true`, the columns that the DataFrame omits get their default values.
 `ErrorIfExists`|Creates a new table and writes data. Fails if the table already exists. Requires [Spark Catalog support](#spark-catalog-support).
 `Ignore`|Creates the table and writes data only if the table does not already exist. A no-op if the table exists. Requires [Spark Catalog support](#spark-catalog-support).
 
@@ -261,14 +261,62 @@ bytesPerTransaction | Long       |Maximum size of each transaction. Default: 104
 numWriteThreads| Integer    |The number of threads to use for writing per Spark worker.  Default: 8
 assumeIdempotentRows| Boolean    |When `true`, the connector uses a higher-throughput 'at-least-once' write mode. See [Spanner documentation](https://docs.cloud.google.com/spanner/docs/batch-write) for use cases and limitations. Default: `false`
 maxPendingTransactions| Integer    |The maximum number of concurrent batches that can be in-flight. This is used to control backpressure. Default: 20
-mutationType| String     |The row write mode used. Valid values are: insert, insert_or_update, replace, update. Default: insert_or_update
-overwriteMode| String     |Controls behavior when using `mode("overwrite")`. `truncate` (default) deletes all rows but keeps the table schema. `recreate` drops and recreates the table from the DataFrame schema.
-enablePartialRowUpdates| Boolean    |When `true`, the connector uses the DataFrame schema instead of the Spanner table schema, allowing writes with a subset of columns. Requires `mutationType` set to `update` or `insert_or_update`. Default: `false`
+mutationType| String     |The row write mode used. Valid values are: `insert`, `insert_or_update` (or `upsert`), `replace`, `update`, and `delete`. With `delete`, each row deletes the Spanner row with the same primary key: the DataFrame needs only the primary key columns, in any order, and `assumeIdempotentRows=true` is supported. The connector rejects other values before it writes anything. Default: `insert_or_update`
+overwriteMode| String     |Controls behavior when using `mode("overwrite")`. `truncate` (default) deletes all rows but keeps the table schema. `recreate` drops and recreates the table from the DataFrame schema. The columns keep their Spanner types, such as `JSON` and `UUID`. The primary key comes from DataFrame columns with `spanner.primaryKey` metadata, if they define a different key, and otherwise from the table that it replaces, in that table's key order. The connector builds the new table definition first, so a DataFrame without the primary key columns fails before the table is dropped. The table is emptied or recreated when the write starts, not when Spark plans the query.
+enablePartialRowUpdates| Boolean    |When `true`, the connector uses the DataFrame schema instead of the Spanner table schema, allowing writes with a subset of columns. Requires `mutationType` set to `update` or `insert_or_update`. A `replace` write must include every writable column even when this is `true`, because REPLACE clears the columns that the DataFrame omits. Default: `false`
+operationColumn| String     |The name of a `STRING` DataFrame column that holds each row's operation, for change data capture (CDC) input such as a Delta Lake change data feed. `insert`, `i`, `c`, and Debezium snapshot reads (`r`, `read`, `snapshot`) use `cdcInsertMode`; `update`, `u`, and `update_postimage` use `cdcUpdateMode`; `upsert` and `insert_or_update` upsert; `strict_insert` inserts; `strict_update` updates; `replace` replaces; `delete` and `d` delete by primary key; and `update_preimage`, `noop`, and `skip` rows are skipped. Each write task coalesces rows that have the same primary key, and a strict update of a row that an earlier row deleted fails, as it does in Spanner. The column is not written to Spanner. When this is set, `mutationType` is ignored. With `enablePartialRowUpdates=true`, `cdcInsertMode` and `cdcUpdateMode` cannot be `replace`, and a `replace` row clears the columns that the DataFrame omits.
+versionColumn| String     |The name of an orderable DataFrame column, such as `_commit_version`. When rows have the same primary key, only the row with the highest version is written. The column is not written to Spanner. On Spark 3.1, which cannot cluster the input, cluster it by primary key and sort it by version before the write, and set `inputClusteredByPrimaryKey=true`.
+inputClusteredByPrimaryKey| Boolean    |Set to `true` when the DataFrame is already clustered by primary key and sorted by `versionColumn` within each partition, so the rows for each key are next to each other. Each write task then combines the rows for a key as they arrive and does not track keys across batches. Default: `false`
+deduplicateByPrimaryKey| Boolean    |When `true`, each write task coalesces rows that have the same primary key and writes only the last one. `operationColumn` and `versionColumn` always coalesce. Default: `false`
+cdcInsertMode| String     |The mutation for `insert` operations in `operationColumn`: `insert_or_update`, `insert`, `update`, or `replace`. Default: `insert_or_update`
+cdcUpdateMode| String     |The mutation for `update` operations in `operationColumn`: `insert_or_update`, `insert`, `update`, or `replace`. Default: `insert_or_update`
+commitTimestampColumns| String     |Comma-separated `TIMESTAMP` columns, created with `allow_commit_timestamp=true`, that every write except a delete sets to the commit timestamp, even when the DataFrame omits them. In PostgreSQL databases, these are `spanner.commit_timestamp` columns. A commit timestamp column can be part of the primary key only for inserts and upserts that do not coalesce rows by primary key. Not supported with `overwriteMode=recreate`.
+clusterByPrimaryKey| Boolean    |On Spark 3.2 and later, when `operationColumn`, `versionColumn`, or `deduplicateByPrimaryKey` is set, the connector asks Spark to cluster rows by primary key and sort them by `versionColumn`, so that one task coalesces all the rows for a key. Set to `false` if the input is already clustered; with `versionColumn`, also set `inputClusteredByPrimaryKey=true`. Spark clusters `UUID` key values as case-sensitive strings, so on a table with a `UUID` primary key column, `versionColumn` needs the values in one case (for example, `lower(id)`) and `inputClusteredByPrimaryKey=true`. Default: `true`
+deleteUsePartitionedDml| Boolean    |For Spark SQL `DELETE FROM` on a catalog table, runs the delete as Partitioned DML instead of one transaction. A delete without a `WHERE` clause, or one that exceeds Spanner's transaction limits, uses Partitioned DML anyway. Default: `false`
 grpcCompression| String     |Compression for gRPC requests and responses. Use `gzip` to enable compression or `identity` to disable it. By default, the Spanner client uses its normal compression settings.
 emulatorHost| String     |The host and port of the Spanner emulator (e.g. `localhost:9010`) or a Spanner Omni instance (e.g. `localhost:15000`). When set, the connector connects to the emulator or Spanner Omni instead of Cloud Spanner. Useful for local development and testing.
 
 `mutationsPerTransaction` and `bytesPerTransaction` are both used when building a transaction to send to spanner.
 
+Spanner column names are case-insensitive, so the connector rejects a DataFrame
+with two columns whose names differ only by case.
+
+#### Generated Columns
+
+Reads return
+[generated columns](https://cloud.google.com/spanner/docs/generated-column/how-to).
+Writes can omit them, even without `enablePartialRowUpdates`, because Spanner
+computes them. `insert`, `insert_or_update`, and `replace` writes reject a
+DataFrame that includes a generated column. `update` writes accept generated
+primary key columns, and `delete` writes accept any generated column. A delete
+needs the generated primary key columns, because they are part of the key.
+
+On tables whose primary key includes a generated column, `operationColumn` is
+not supported, and `versionColumn` and `deduplicateByPrimaryKey` need
+`mutationType` set to `update` or `delete`.
+
+
+#### Structured Streaming
+
+The connector is also a
+[Structured Streaming](https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html)
+sink. Each micro-batch is written with the write options above, including
+`mutationType=delete` and `operationColumn`. Delivery is at-least-once: a
+retried micro-batch writes its rows again, so use writes that are safe to
+repeat, such as `insert_or_update`, `delete`, or CDC rows with
+`versionColumn`. Only the append output mode is supported. Spark 3.1 and 3.2 do
+not cluster streaming writes by primary key, so there `versionColumn` needs
+`inputClusteredByPrimaryKey=true`.
+
+```python
+(stream_df.writeStream.format("cloud-spanner")
+    .option("projectId", "$YourProjectId")
+    .option("instanceId", "$YourInstanceId")
+    .option("databaseId", "$YourDatabaseId")
+    .option("table", "$YourTable")
+    .option("checkpointLocation", "$YourCheckpointDir")
+    .start())
+```
 
 #### Data Types
 The connector supports writing the following Spark data types to Spanner.
@@ -324,6 +372,12 @@ Spark Array Element Type|Spanner PostgreSql Array Type
 > Pre-existing Google Spanner limitations apply. Specifically:
 > - Column value size is limited to 10MB,
 > - In GoogleSQL, `NUMERIC` type is limited to 9 digits of scale, Spark supports up to 38.
+
+The connector also writes some Spark types to wider Spanner types without losing
+data: `IntegerType`, `ShortType`, and `ByteType` to `INT64` (`bigint`), and
+`FloatType` to `FLOAT64` (`double precision`), including array elements. It
+writes a `StringType` value, or an array of strings, to a `JSON` (GoogleSQL) or
+`jsonb` (PostgreSQL) column as JSON.
 
 ### Spark Catalog Support <a id="spark-catalog-support"></a>
 
@@ -403,6 +457,39 @@ You can also use the DataFrame `writeTo` API for `ErrorIfExists` semantics:
 
 ```python
 df.writeTo("spanner.my_table").tableProperty("primaryKeys", "id").create()
+```
+
+#### Incremental Writes to Catalog Tables
+
+Catalog tables accept the write options above. By default, Spark matches the
+columns of `INSERT INTO` and `df.writeTo` to the table's writable columns, as
+for any catalog table (`STORED` generated columns are omitted automatically on
+Spark 3.4 and later; on Spark 3.1 to 3.3, set `acceptAnySchema=true` to omit
+them). To write a subset of columns with `enablePartialRowUpdates`, delete rows
+with `mutationType=delete`, or apply CDC rows with `operationColumn`, set the
+catalog option `acceptAnySchema=true`. Under `acceptAnySchema=true`, Spark skips
+positional output resolution and all writes (including SQL `INSERT INTO ...
+SELECT`) match columns by name rather than `SELECT` position, so name or alias
+the DataFrame or `SELECT` columns after the table's columns:
+
+```python
+spark.conf.set("spark.sql.catalog.spanner.acceptAnySchema", "true")
+(changes_df.writeTo("spanner.my_table")
+    .option("operationColumn", "_change_type")
+    .append())
+```
+
+#### Deleting Rows
+
+`DELETE FROM` deletes the rows that match its `WHERE` clause in one
+transaction. The connector translates the filters to Spanner SQL and rejects
+filters that it cannot translate. If the transaction exceeds Spanner's
+mutation or resource limits, the connector runs the delete as Partitioned DML
+instead. A `DELETE FROM` without a `WHERE` clause deletes every row with
+Partitioned DML, and a condition that is always false deletes nothing.
+
+```sql
+DELETE FROM spanner.my_table WHERE score < 10
 ```
 
 ### Exporting Spanner Graphs
@@ -622,6 +709,11 @@ When DataBoost is enabled, all queries that are fed into Cloud Spanner must be r
 ### PostgreSQL
 
 The connector supports the Spanner [PostgreSQL interface-enabled databases](https://cloud.google.com/spanner/docs/postgresql-interface#postgresql-components).
+
+The `table` option first matches a table name exactly, which finds tables
+created with a quoted mixed-case name. Otherwise it uses the lower-case name
+that PostgreSQL stores for an unquoted name, so `MyTable` finds a table created
+with `CREATE TABLE MyTable`.
 
 #### Data types
 

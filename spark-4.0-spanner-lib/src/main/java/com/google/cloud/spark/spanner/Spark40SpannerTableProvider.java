@@ -14,4 +14,4 @@
 
 package com.google.cloud.spark.spanner;
 
-public class Spark40SpannerTableProvider extends SparkSpannerTableProviderBase {}
+public class Spark40SpannerTableProvider extends Spark35SpannerTableProvider {}

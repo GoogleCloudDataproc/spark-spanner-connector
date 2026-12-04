@@ -112,16 +112,17 @@ public class Spark32SpannerWrite implements RequiresDistributionAndOrdering {
     if (overwrite != null) {
       throw SpannerStreamingWrite.completeModeNotSupported();
     }
-    CaseInsensitiveStringMap writerProperties;
-    if (SparkVersion.isAtLeast("3.3")) {
-      // Spark 3.3 and later cluster streaming writes as they cluster batch writes.
-      writerProperties = writerProperties();
-    } else {
-      SpannerUtils.requireClusteredVersionedInput(properties);
-      writerProperties = properties;
-    }
     return new SpannerStreamingWrite(
-        this.info, writerProperties, this.spannerTypes, this.primaryKeyColumns);
+        this.info, streamingWriterProperties(), this.spannerTypes, this.primaryKeyColumns);
+  }
+
+  /**
+   * Returns the options for streaming writers. Spark 3.2 does not cluster streaming writes by
+   * primary key, so {@code versionColumn} requires pre-clustered input. Overridden by Spark 3.3+.
+   */
+  protected CaseInsensitiveStringMap streamingWriterProperties() {
+    SpannerUtils.requireClusteredVersionedInput(properties);
+    return properties;
   }
 
   /**
@@ -135,7 +136,7 @@ public class Spark32SpannerWrite implements RequiresDistributionAndOrdering {
    * versionColumn is rejected, because versions of a key could reach Spanner from different tasks.
    */
   @VisibleForTesting
-  CaseInsensitiveStringMap writerProperties() {
+  protected CaseInsensitiveStringMap writerProperties() {
     if (!requirePkClustering) {
       SpannerUtils.requireClusteredVersionedInput(properties);
       return properties;

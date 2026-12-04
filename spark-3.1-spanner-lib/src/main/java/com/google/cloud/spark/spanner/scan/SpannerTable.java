@@ -31,7 +31,6 @@ import com.google.cloud.spark.spanner.SpannerTableSchema;
 import com.google.cloud.spark.spanner.SpannerUtils;
 import com.google.cloud.spark.spanner.SpannerWriteBuilder;
 import com.google.cloud.spark.spanner.SparkFilterUtils;
-import com.google.cloud.spark.spanner.SparkVersion;
 import com.google.cloud.spark.spanner.binding.ParameterRegistry;
 import com.google.cloud.spark.spanner.binding.SpannerTypeBinder;
 import com.google.cloud.spark.spanner.planning.expression.LiteralExpr;
@@ -42,6 +41,7 @@ import com.google.common.base.Strings;
 import com.google.common.base.Verify;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -520,9 +520,22 @@ public class SpannerTable implements Table, SupportsRead, SupportsWrite, Support
     return new CaseInsensitiveStringMap(merged);
   }
 
+  private static final boolean SPARK_HAS_V2_DELETE_PREDICATES = hasV2DeletePredicateApi();
+
+  private static boolean hasV2DeletePredicateApi() {
+    for (Method method : SupportsDelete.class.getMethods()) {
+      if ("canDeleteWhere".equals(method.getName())
+          && method.getParameterCount() == 1
+          && !Filter[].class.equals(method.getParameterTypes()[0])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   @Override
   public boolean canDeleteWhere(Filter[] filters) {
-    if (SparkVersion.isAtLeast("3.4") && !validatesV2DeletePredicates()) {
+    if (SPARK_HAS_V2_DELETE_PREDICATES && !validatesV2DeletePredicates()) {
       return false;
     }
     return canTranslateDeleteFilters(filters, this.dbSchema.getColumnsMap(), this.isPostgreSql);
@@ -580,7 +593,7 @@ public class SpannerTable implements Table, SupportsRead, SupportsWrite, Support
 
   @Override
   public void deleteWhere(Filter[] filters) {
-    if (SparkVersion.isAtLeast("3.4") && !validatesV2DeletePredicates()) {
+    if (SPARK_HAS_V2_DELETE_PREDICATES && !validatesV2DeletePredicates()) {
       throw new SpannerConnectorException(
           SpannerErrorCode.UNSUPPORTED,
           "DELETE FROM pushdown on Spark 3.4+ requires the spark-3.5-spanner (or newer)"

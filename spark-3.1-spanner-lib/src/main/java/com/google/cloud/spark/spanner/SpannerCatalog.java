@@ -28,7 +28,7 @@ import com.google.cloud.spark.spanner.scan.SpannerTable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.base.Verify;
-import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.google.gson.reflect.TypeToken;
@@ -63,15 +63,15 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
       new MetadataBuilder().putBoolean(SpannerUtils.PRIMARY_KEY_TAG, true).build();
   private static final Logger log = LoggerFactory.getLogger(SpannerCatalog.class);
 
-  // Version-specific SpannerTable subclasses, most specific first, with the oldest Spark version
-  // that each needs. The first class that exists and that the running Spark supports is used, so a
-  // newer version's jar on the classpath of an older Spark is ignored. Each class has the same
-  // constructor as SpannerTable.
-  private static final ImmutableMap<String, String> VERSIONED_TABLE_CLASSES =
-      ImmutableMap.of(
-          "com.google.cloud.spark.spanner.scan.Spark41SpannerTable", "4.1",
-          "com.google.cloud.spark.spanner.scan.Spark35SpannerTable", "3.4",
-          "com.google.cloud.spark.spanner.scan.Spark32SpannerTable", "3.2");
+  // Version-specific SpannerTable subclasses, most specific first. Each connector jar bundles
+  // classes up to its target Spark version, so the first available class matches the connector
+  // artifact. Each class has the same constructor as SpannerTable.
+  private static final ImmutableList<String> VERSIONED_TABLE_CLASSES =
+      ImmutableList.of(
+          "com.google.cloud.spark.spanner.scan.Spark41SpannerTable",
+          "com.google.cloud.spark.spanner.scan.Spark35SpannerTable",
+          "com.google.cloud.spark.spanner.scan.Spark33SpannerTable",
+          "com.google.cloud.spark.spanner.scan.Spark32SpannerTable");
 
   private String catalogName;
   private CaseInsensitiveStringMap options;
@@ -194,11 +194,7 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
 
     CaseInsensitiveStringMap catalogTableOptions = buildCatalogTableOptions(forCatalogInsert);
 
-    for (Map.Entry<String, String> versionedClass : VERSIONED_TABLE_CLASSES.entrySet()) {
-      String className = versionedClass.getKey();
-      if (!SparkVersion.isAtLeast(versionedClass.getValue())) {
-        continue;
-      }
+    for (String className : VERSIONED_TABLE_CLASSES) {
       try {
         return (Table)
             Class.forName(className)
@@ -214,8 +210,8 @@ public class SpannerCatalog implements TableCatalog, AutoCloseable {
         // The class exists but its constructor failed; a less specific class would fail too.
         Throwables.throwIfUnchecked(e.getCause());
         throw new IllegalStateException("Failed to create " + className, e.getCause());
-      } catch (ReflectiveOperationException e) {
-        // The connector jar for this Spark version does not include this class.
+      } catch (ReflectiveOperationException | LinkageError e) {
+        // The connector jar for this Spark version does not include or cannot link this class.
         log.debug("Skipping {} for catalog table {}: {}", className, table, e.toString());
       }
     }

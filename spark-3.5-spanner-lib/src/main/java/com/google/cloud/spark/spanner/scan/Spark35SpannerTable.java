@@ -39,7 +39,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap;
  * PredicateUtils.toV1}, whose {@code OR} branch drops an untranslatable disjunct when the other
  * disjunct converts, which would miscompile {@code OR} and {@code NOT (... OR ...)} deletes.
  */
-public class Spark35SpannerTable extends Spark32SpannerTable {
+public class Spark35SpannerTable extends Spark33SpannerTable {
 
   public Spark35SpannerTable(Map<String, String> properties) {
     super(properties);

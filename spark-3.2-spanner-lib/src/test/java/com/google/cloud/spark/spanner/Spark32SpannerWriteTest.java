@@ -365,6 +365,26 @@ public class Spark32SpannerWriteTest {
     assertThat(write.toStreaming()).isInstanceOf(SpannerStreamingWrite.class);
   }
 
+  @Test
+  public void testStreamingWriteWithVersionColumnRequiresPreClusteredInput() {
+    Spark32SpannerWrite unclustered =
+        newWrite(
+            accountSchema(),
+            ImmutableMap.of("table", "Account", "versionColumn", "_ver"),
+            "accountId");
+    SpannerConnectorException ex =
+        assertThrows(SpannerConnectorException.class, unclustered::toStreaming);
+    assertThat(ex).hasMessageThat().contains("inputClusteredByPrimaryKey=true");
+
+    Spark32SpannerWrite preClustered =
+        newWrite(
+            accountSchema(),
+            ImmutableMap.of(
+                "table", "Account", "versionColumn", "_ver", "inputClusteredByPrimaryKey", "true"),
+            "accountId");
+    assertThat(preClustered.toStreaming()).isInstanceOf(SpannerStreamingWrite.class);
+  }
+
   private static StructType accountSchema() {
     return new StructType(
         new StructField[] {
